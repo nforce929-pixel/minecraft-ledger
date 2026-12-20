@@ -1,0 +1,32 @@
+
+name: Build Windows exe
+ 
+# Runs only when you press the "Run workflow" button in the Actions tab.
+on:
+  workflow_dispatch:
+ 
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+ 
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+ 
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+ 
+      - name: Build the program
+        run: pyinstaller --onefile --windowed --name MinecraftItemLedger minecraft_item_ledger.py
+ 
+      - name: Keep the finished exe for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinecraftItemLedger-windows
+          path: dist/MinecraftItemLedger.exe
+          if-no-files-found: error
+ 
