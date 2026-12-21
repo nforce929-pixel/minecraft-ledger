@@ -5,15 +5,19 @@ A small desktop program for keeping track of the items you own.
 Needs only Python 3.8+ (tkinter ships with the standard installer).
 Your list is saved automatically in "minecraft_items.json", which lives in the
 same folder as this program, so you can carry both together on a USB stick.
-All the pixel-art icons are drawn by the program itself; there are no image files.
+The built-in pixel-art icons are drawn by the program itself. If an "icons" folder
+next to the program holds pictures named after items (diamond.png, iron_ingot.png ...),
+those are used instead. The Icons button fills that folder from your own game file.
 """
 
 import json
 import math
 import os
 import random
+import re
 import sys
 import uuid
+import zipfile
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog
@@ -27,6 +31,7 @@ def app_dir():
 
 
 DATA_FILE = os.path.join(app_dir(), "minecraft_items.json")
+ICON_DIR = os.path.join(app_dir(), "icons")
 MAX_QTY = 20_000_000_000_000_000  # 20 quadrillion
 ALL = "All locations"
 NONE = "No location"
@@ -339,6 +344,67 @@ def grid_for(rule):
 
 
 # ----------------------------------------------------------------------------
+# Optional picture files from your own copy of the game
+# ----------------------------------------------------------------------------
+ICON_ALIASES = {"redstone_dust": "redstone", "lapis": "lapis_lazuli", "gold": "gold_ingot",
+                "iron": "iron_ingot", "copper": "copper_ingot", "netherite": "netherite_ingot",
+                "wood": "oak_log", "log": "oak_log", "planks": "oak_planks", "plank": "oak_planks"}
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower().replace("'", "")).strip("_")
+
+
+def icon_candidates(name):
+    base = slug(name)
+    names = [ICON_ALIASES[base]] if base in ICON_ALIASES else []
+    names.append(base)
+    if base.endswith("s"):
+        names.append(base[:-1])
+    out = []
+    for n in names:
+        out += [n, n + "_side", n + "_front"]
+    return out
+
+
+def scan_icon_files():
+    found = {}
+    try:
+        for entry in os.listdir(ICON_DIR):
+            stem, ext = os.path.splitext(entry)
+            if ext.lower() == ".png":
+                found[stem.lower()] = os.path.join(ICON_DIR, entry)
+    except OSError:
+        pass
+    return found
+
+
+def minecraft_versions_dir():
+    candidates = []
+    if os.environ.get("APPDATA"):
+        candidates.append(os.path.join(os.environ["APPDATA"], ".minecraft", "versions"))
+    candidates += [os.path.expanduser("~/Library/Application Support/minecraft/versions"),
+                   os.path.expanduser("~/.minecraft/versions")]
+    return next((c for c in candidates if os.path.isdir(c)), None)
+
+
+def extract_icons(jar_path, dest):
+    """Copy the item and block pictures out of a game .jar (a zip file) into dest. Returns the count."""
+    os.makedirs(dest, exist_ok=True)
+    count = 0
+    with zipfile.ZipFile(jar_path) as jar:
+        names = jar.namelist()
+        # blocks first, then items, so an item picture wins if both share a name
+        for folder in ("assets/minecraft/textures/block/", "assets/minecraft/textures/item/"):
+            for entry in names:
+                if entry.startswith(folder) and entry.endswith(".png") and "/" not in entry[len(folder):]:
+                    with jar.open(entry) as src, open(os.path.join(dest, os.path.basename(entry)), "wb") as out:
+                        out.write(src.read())
+                    count += 1
+    return count
+
+
+# ----------------------------------------------------------------------------
 # Data
 # ----------------------------------------------------------------------------
 def fmt(n):
@@ -515,6 +581,7 @@ class App:
         self.root = root
         self.ledger = Ledger(DATA_FILE)
         self.icons = {}
+        self.icon_files = scan_icon_files()
         root.title("Minecraft Item Ledger")
         root.geometry("940x640")
         root.minsize(760, 480)
@@ -569,11 +636,63 @@ class App:
                     img.put(color, (x, y))
         return img.zoom(zoom, zoom)
 
+    def load_picture(self, path):
+        try:
+            img = tk.PhotoImage(file=path)
+        except tk.TclError:
+            return None
+        w, h = img.width(), img.height()
+        if h > w:                                   # animated texture: keep the first frame
+            first = tk.PhotoImage()
+            first.tk.call(first.name, "copy", img.name, "-from", 0, 0, w, w)
+            img, h = first, w
+        if w < 32:
+            factor = max(1, round(32 / w))
+            img = img.zoom(factor, factor)
+        elif w > 32:
+            factor = max(1, round(w / 32))
+            img = img.subsample(factor, factor)
+        return img
+
     def icon(self, name):
+        for cand in icon_candidates(name):
+            path = self.icon_files.get(cand)
+            if path:
+                key = ("file", path)
+                if key not in self.icons:
+                    self.icons[key] = self.load_picture(path)
+                if self.icons[key] is not None:
+                    return self.icons[key]
+                break
         rule = rule_for(name)
-        if rule not in self.icons:
-            self.icons[rule] = self.make_image(grid_for(rule), 2)
-        return self.icons[rule]
+        key = ("rule", rule)
+        if key not in self.icons:
+            self.icons[key] = self.make_image(grid_for(rule), 2)
+        return self.icons[key]
+
+    def import_game_icons(self):
+        start = minecraft_versions_dir()
+        opts = dict(title="Pick your game file (for example 1.21.jar)",
+                    filetypes=[("Game file", "*.jar"), ("All files", "*.*")])
+        if start:
+            opts["initialdir"] = start
+        path = filedialog.askopenfilename(**opts)
+        if not path:
+            return
+        try:
+            count = extract_icons(path, ICON_DIR)
+        except (OSError, zipfile.BadZipFile) as err:
+            self.say("Could not read the file", f"That file could not be opened as a game file.\n\n{err}")
+            return
+        if not count:
+            self.say("No pictures found", "That file has no item pictures in it. "
+                     "Pick the game's version file, a .jar inside .minecraft/versions.")
+            return
+        self.icon_files = scan_icon_files()
+        self.icons.clear()
+        self.render()
+        self.say("Icons loaded", f"Copied {count} pictures into the icons folder next to this program. "
+                 "Items now use them where the names match.")
 
     def draw_bg(self, event=None):
         w, h = self.bg.winfo_width(), self.bg.winfo_height()
@@ -668,7 +787,8 @@ class App:
         self.filter_box.grid(row=0, column=2, padx=8, ipady=2)
         self.filter_box.bind("<<ComboboxSelected>>", lambda e: self.render())
         MCButton(frame, "Export", self.export_backup, self.font).grid(row=0, column=3, padx=(0, 6))
-        MCButton(frame, "Import", self.import_backup, self.font).grid(row=0, column=4)
+        MCButton(frame, "Import", self.import_backup, self.font).grid(row=0, column=4, padx=(0, 6))
+        MCButton(frame, "Icons", self.import_game_icons, self.font).grid(row=0, column=5)
 
     def build_table(self):
         frame = tk.Frame(self.outer, bg="#373737", relief="sunken", bd=3)
